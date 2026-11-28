@@ -434,6 +434,9 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
+// suffix of the MACaQ pre-scale tensors, see load_tensors_macaq
+static const std::string prescale_suffix = ".pre_scale";
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
@@ -441,6 +444,32 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+
+    // MACaQ: a pre_scale indexes the input channels of its weight, so it is sliced like the activation that feeds the matmul.
+    // It is split like the weight itself when that is split on ne[0] (partial sums), and mirrored otherwise.
+    // The block Hadamard that follows the scale is block-diagonal and runs on each device's slice, so every slice must hold whole blocks.
+    if (tensor_name.size() > prescale_suffix.size() &&
+            tensor_name.compare(tensor_name.size() - prescale_suffix.size(), prescale_suffix.size(), prescale_suffix) == 0) {
+        const std::string weight_name = tensor_name.substr(0, tensor_name.size() - prescale_suffix.size()) + ".weight";
+        const ggml_tensor * w = ud->model->get_tensor(weight_name.c_str());
+        if (w != nullptr) {
+            ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
+            if (ws.axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[0] == w->ne[0]) {
+                const int64_t block = ud->model->hdmd.macaq_block;
+                for (uint32_t is = 0; is < ws.n_segments; ++is) {
+                    for (size_t j = 0; j < ud->n_devices; ++j) {
+                        if (block > 0 && ws.ne[is*ud->n_devices + j] % block != 0) {
+                            throw std::runtime_error(format(
+                                "MACaQ: the tensor split of '%s' cuts a Hadamard block of %lld (device %zu holds %lld of segment %u), use --split-mode layer or a --tensor-split that keeps the slices block-aligned",
+                                weight_name.c_str(), (long long) block, j, (long long) ws.ne[is*ud->n_devices + j], is));
+                        }
+                    }
+                }
+                return ws;
+            }
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
@@ -2181,8 +2210,6 @@ static bool hadamard_arch_verified(llm_arch arch) {
     }
 }
 
-static const std::string prescale_suffix = ".pre_scale";
-
 // a matmul weight kind that build_lora_mm/build_lora_mm_id consume in every verified arch
 static bool is_hadamard_foldable_weight(const std::string & name) {
     static const char * kinds[] = {
@@ -2353,9 +2380,6 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         }
         if (hdmd.macaq_block == 0 || (hdmd.macaq_block & (hdmd.macaq_block - 1)) != 0) {
             throw std::runtime_error(format("invalid macaq.hadamard_block: %u", hdmd.macaq_block));
-        }
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for MACaQ models, use -sm layer");
         }
         if (!hadamard_arch_verified(arch)) {
             throw std::runtime_error(format(
